@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 from datetime import datetime
 
 import coloredlogs
@@ -17,6 +18,9 @@ if os.environ.get("DEBUG"):
 
 app = App(token=os.environ["SLACK_BOT_TOKEN"])
 DUMMY_SERVER_URL = os.environ.get("DUMMY_SERVER_URL", "http://localhost:8000")
+
+# sheet_name -> threading.Event (setされたら停止)
+_auto_refresh_events: dict[str, threading.Event] = {}
 
 
 @app.event("message")
@@ -41,13 +45,46 @@ def build_safety_blocks(event_name: str) -> list:
     for m in settings.safety_check.members:
         status = "✅ 回答済" if str(m.employee_id) in answered else "⏳ 未回答"
         lines.append(f"<@{m.slack_user_id}>  {status}")
+
+    updated_at = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+    is_auto = event_name in _auto_refresh_events and not _auto_refresh_events[event_name].is_set()
+    auto_label = "🟢 自動更新: ON" if is_auto else "⚫ 自動更新: OFF"
+    toggle_action = "stop_auto_refresh" if is_auto else "start_auto_refresh"
+    toggle_label = "⏹ 自動更新を停止" if is_auto else "▶ 自動更新を開始"
+
     return [
         {"type": "header", "text": {"type": "plain_text", "text": f"📋 {event_name} - 安否確認状況"}},
         {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": f"{auto_label}　｜　更新日時: {updated_at}"}]},
         {"type": "actions", "block_id": f"ampi_{event_name}", "elements": [
-            {"type": "button", "text": {"type": "plain_text", "text": "🔄 更新"}, "action_id": "refresh_safety"}
+            {"type": "button", "text": {"type": "plain_text", "text": "🔄 今すぐ更新"}, "action_id": "refresh_safety"},
+            {"type": "button", "text": {"type": "plain_text", "text": toggle_label}, "action_id": toggle_action,
+             "value": event_name},
         ]},
     ]
+
+
+def auto_refresh(client, channel: str, ts: str, sheet_name: str, interval: int = 30):
+    stop_event = _auto_refresh_events[sheet_name]
+    employee_ids = {str(m.employee_id) for m in settings.safety_check.members}
+    while not stop_event.wait(interval):
+        blocks = build_safety_blocks(sheet_name)
+        client.chat_update(channel=channel, ts=ts, blocks=blocks, text=f"{sheet_name} - 安否確認状況")
+        res = requests.get(f"{DUMMY_SERVER_URL}/api/safety/list", params={"event_name": sheet_name})
+        records = res.json() if res.ok else []
+        answered = {
+            str(r["ユーザーID"])
+            for r in records
+            if isinstance(r, dict) and str(r.get("ユーザーID")) in employee_ids and all(r.get(f) for f in REQUIRED_FIELDS)
+        }
+        if answered >= employee_ids:
+            stop_event.set()
+    # 停止後に最終更新
+    client.chat_update(
+        channel=channel, ts=ts,
+        blocks=build_safety_blocks(sheet_name),
+        text=f"{sheet_name} - 安否確認状況",
+    )
 
 
 @app.command("/ampi")
@@ -63,11 +100,17 @@ def handle_ampi(ack, client, command):
     if not res.ok:
         client.chat_postMessage(channel=command["channel_id"], text=f"エラー: {res.text}")
         return
-    client.chat_postMessage(
+    _auto_refresh_events[sheet_name] = threading.Event()
+    post = client.chat_postMessage(
         channel=settings.safety_check.channel_id,
         blocks=build_safety_blocks(sheet_name),
         text=f"{sheet_name} - 安否確認状況",
     )
+    threading.Thread(
+        target=auto_refresh,
+        args=(client, settings.safety_check.channel_id, post["ts"], sheet_name),
+        daemon=True,
+    ).start()
     for m in settings.safety_check.members:
         dm = client.conversations_open(users=m.slack_user_id)
         dm_channel = dm["channel"]["id"]
@@ -77,21 +120,20 @@ def handle_ampi(ack, client, command):
             blocks=[
                 {"type": "section", "text": {"type": "mrkdwn", "text": f"*{event_name}*の安否確認に回答してください"}},
                 {"type": "actions", "block_id": f"ampi_{sheet_name}", "elements": [
-                    {"type": "button", "text": {"type": "plain_text", "text": "安否を回答する"}, "action_id": "open_safety_modal",
-                     "value": "placeholder"}
+                    {"type": "button", "text": {"type": "plain_text", "text": "安否を回答する"},
+                     "action_id": "open_safety_modal", "value": "placeholder"}
                 ]},
             ],
         )
         ts = post_res["ts"]
         client.chat_update(
-            channel=dm_channel,
-            ts=ts,
+            channel=dm_channel, ts=ts,
             text="安否確認の回答をお願いします",
             blocks=[
                 {"type": "section", "text": {"type": "mrkdwn", "text": f"*{event_name}*の安否確認に回答してください"}},
                 {"type": "actions", "block_id": f"ampi_{sheet_name}", "elements": [
-                    {"type": "button", "text": {"type": "plain_text", "text": "安否を回答する"}, "action_id": "open_safety_modal",
-                     "value": f"{sheet_name}:{m.employee_id}:{dm_channel}:{ts}"}
+                    {"type": "button", "text": {"type": "plain_text", "text": "安否を回答する"},
+                     "action_id": "open_safety_modal", "value": f"{sheet_name}:{m.employee_id}:{dm_channel}:{ts}"}
                 ]},
             ],
         )
@@ -100,11 +142,13 @@ def handle_ampi(ack, client, command):
 def build_safety_modal(sheet_name: str, employee_id: int, dm_channel: str, ts: str, current: dict = {}) -> dict:
     def options(values):
         return [{"text": {"type": "plain_text", "text": v}, "value": v} for v in values]
+
     def select(values, key):
         el = {"type": "static_select", "action_id": "value", "options": options(values)}
         if current.get(key):
             el["initial_option"] = {"text": {"type": "plain_text", "text": current[key]}, "value": current[key]}
         return el
+
     return {
         "type": "modal",
         "callback_id": "submit_safety",
@@ -155,23 +199,17 @@ def handle_submit_safety(ack, body, view, client):
         "家屋の状況": kaoku,
         "コメント": comment,
     })
-    lines = [
-        f"本人の安否: {honin}",
-        f"出社可否: {shukkin}",
-        f"家族の安否: {kazoku}",
-        f"家屋の状況: {kaoku}",
-    ]
+    lines = [f"本人の安否: {honin}", f"出社可否: {shukkin}", f"家族の安否: {kazoku}", f"家屋の状況: {kaoku}"]
     if comment:
         lines.append(f"コメント: {comment}")
     client.chat_update(
-        channel=dm_channel,
-        ts=ts,
+        channel=dm_channel, ts=ts,
         text="安否確認に回答しました",
         blocks=[
             {"type": "section", "text": {"type": "mrkdwn", "text": "✅ 安否確認に回答しました\n" + "\n".join(lines)}},
             {"type": "actions", "elements": [
-                {"type": "button", "text": {"type": "plain_text", "text": "回答を変更する"}, "action_id": "open_safety_modal",
-                 "value": f"{sheet_name}:{employee_id}:{dm_channel}:{ts}"}
+                {"type": "button", "text": {"type": "plain_text", "text": "回答を変更する"},
+                 "action_id": "open_safety_modal", "value": f"{sheet_name}:{employee_id}:{dm_channel}:{ts}"}
             ]},
         ],
     )
@@ -183,8 +221,35 @@ def handle_refresh(ack, body, client):
     block_id = next(b["block_id"] for b in body["message"]["blocks"] if b.get("block_id", "").startswith("ampi_"))
     event_name = block_id.removeprefix("ampi_")
     client.chat_update(
-        channel=body["channel"]["id"],
-        ts=body["message"]["ts"],
+        channel=body["channel"]["id"], ts=body["message"]["ts"],
+        blocks=build_safety_blocks(event_name),
+        text=f"{event_name} - 安否確認状況",
+    )
+
+
+@app.action("stop_auto_refresh")
+def handle_stop_auto_refresh(ack, body, client):
+    ack()
+    event_name = body["actions"][0]["value"]
+    if event_name in _auto_refresh_events:
+        _auto_refresh_events[event_name].set()
+    client.chat_update(
+        channel=body["channel"]["id"], ts=body["message"]["ts"],
+        blocks=build_safety_blocks(event_name),
+        text=f"{event_name} - 安否確認状況",
+    )
+
+
+@app.action("start_auto_refresh")
+def handle_start_auto_refresh(ack, body, client):
+    ack()
+    event_name = body["actions"][0]["value"]
+    channel = body["channel"]["id"]
+    ts = body["message"]["ts"]
+    _auto_refresh_events[event_name] = threading.Event()
+    threading.Thread(target=auto_refresh, args=(client, channel, ts, event_name), daemon=True).start()
+    client.chat_update(
+        channel=channel, ts=ts,
         blocks=build_safety_blocks(event_name),
         text=f"{event_name} - 安否確認状況",
     )
