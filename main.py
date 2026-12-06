@@ -6,6 +6,8 @@ from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
+from settings import settings
+
 load_dotenv()
 
 if os.environ.get("DEBUG"):

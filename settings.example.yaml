@@ -1,0 +1,5 @@
+safety_check:
+  channel_id: XXXXXXXXX
+  members:
+    - employee_id: XXXXXXXXX
+      slack_user_id: XXXXXXXXX

@@ -9,4 +9,5 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "coloredlogs>=15.0.1",
     "watchdog>=7.1.1",
+    "pyyaml>=6.0.4",
 ]
